@@ -1,55 +1,46 @@
-# kvStore
+# lsm-kv-store
 
+A persistent key-value store in Go, built on a log-structured merge tree (LSM tree). No dependencies outside the standard library.
 
-## Project Summary Report
+```go
+db, err := lsm.Open("data", nil)
+db.Put([]byte("city"), []byte("Rabat"))
+v, err := db.Get([]byte("city"))
+db.Delete([]byte("city"))
+db.Scan([]byte("a"), []byte("m"), func(k, v []byte) bool { return true })
+db.Close()
+```
 
-##Project Overview:
+## How it works
 
-The project involves implementing a storage system using a combination of LSM (Log-Structured Merge) Trees, Write-Ahead Logging (WAL), an in-memory database (MemDBTree), and SST (Sorted String Table) Files. These components work together to provide an efficient and durable storage solution.
+- **Write-ahead log.** Each write goes to the log first, with a CRC32 checksum per record. By default the log is synced to disk before `Put` returns. After a crash, `Open` replays the log. A record cut by the crash is dropped, and the log is truncated back to the last good record.
+- **Memtable.** New writes stay in memory, in a skiplist sorted by key.
+- **SSTables.** When the memtable is full (4 MiB by default), it is written to disk as an immutable sorted file. Each file has 4 KiB data blocks with a checksum, an index of the blocks, and a Bloom filter, so a read skips files that cannot hold the key.
+- **Reads.** A read looks in the memtable, then in the SSTables from newest to oldest. A delete is stored as a tombstone, which hides older values.
+- **Compaction.** When there are more than 4 SSTables, they are merged into one. The newest value of each key wins, and tombstones are dropped.
+- **Manifest.** A small file lists the live SSTables and the current log. It is replaced in one step (write, sync, rename), so a crash during a flush or a compaction leaves the old state or the new one. `Open` removes unfinished files.
+- **Concurrency.** Reads run in parallel. Writes are serialized.
 
-### Components:
+## Limits
 
-# LSM Tree:
+- Compaction merges all tables at once and blocks writes while it runs. It is simple and correct, but slow for large data. Leveled compaction would fix this.
+- Flushes also run on the write path.
+- One process only: there is no file lock.
 
-The LSM Tree is a disk-based data structure optimized for write-intensive workloads.
-It maintains multiple levels of sorted key-value pairs to optimize read and write operations.
-The levels include a memtable (in-memory structure), an in-memory immutable memtable, and a series of SSTables on disk.
-Write-Ahead Logging (WAL):
+## Tests
 
-The Write-Ahead Log is used for durability and crash recovery.
-It ensures that changes to the LSM Tree are recorded in a log before being applied to the in-memory and on-disk structures.
-MemDBTree (In-Memory Database Tree):
+```sh
+go test -race ./...
+```
 
-# MemDBTree is an in-memory representation of the LSM Tree.
-It allows for faster read and write operations as data is stored and manipulated in memory.
-Provides methods for getting, setting, and deleting key-value pairs.
-SST File (Sorted String Table File):
+The tests cover crash recovery without `Close`, a torn log record, detection of a damaged table, removal of unfinished files, and 20 000 random operations with flushes, compactions and reopens, checked against a Go map.
 
-The Memtable is an in-memory data structure that serves as the first level of the LSM Tree.
-New write operations are initially stored in the Memtable for quick and efficient write access.
-When the Memtable reaches a certain size, it is flushed to disk as an immutable SSTable.
+## HTTP server
 
-# The SST File represents the on-disk storage structure of the LSM Tree.
-It stores sorted key-value pairs in a durable format, enabling efficient retrieval.
-Implements methods for reading, writing, and managing entries in the file.
-SST File Implementation:
-
-The SSTFile implementation manages the interactions between the in-memory tree (TreeNode), on-disk SST files, and various metadata. Key functionalities include:
-
-Once the Memtable is flushed to disk, it becomes an immutable SSTable.
-Immutable SSTables prevent modifications, ensuring consistency and simplifying read operations.
-Immutable SSTables are sequentially written to disk, optimizing write performance.
-
-File Operations:
-Proper opening and closing of files for each operation to ensure file integrity.
-Metadata Handling:
-Writing and updating metadata at the beginning of the file, including magic numbers, entry counts, and version information.
-Checksum Validation:
-Calculating and validating CRC32 checksums to ensure the integrity of the file contents.
-Read and Write Operations:
-Reading and writing key-value pairs to and from the file, with appropriate error handling.
-LSM Tree Interaction:
-Synchronizing with the in-memory tree for efficient retrieval and storage of data.
-
-
-
+```sh
+go run ./cmd/kvserver -addr 127.0.0.1:8080 -dir data
+curl -X PUT --data hello localhost:8080/kv/greeting
+curl localhost:8080/kv/greeting
+curl "localhost:8080/scan?start=a&limit=10"
+curl -X DELETE localhost:8080/kv/greeting
+```

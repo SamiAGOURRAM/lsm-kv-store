@@ -1,2 +1,3 @@
-module github.com/SamiAGOURRAM/GoProject
-go 1.21.3
+module github.com/SamiAGOURRAM/lsm-kv-store
+
+go 1.23
