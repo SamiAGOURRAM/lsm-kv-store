@@ -24,7 +24,10 @@ import (
 	lsm "github.com/SamiAGOURRAM/lsm-kv-store"
 )
 
-const maxValueSize = 1 << 20
+const (
+	maxValueSize = 1 << 20 // largest value a PUT accepts
+	maxScanBytes = 4 << 20 // largest scan answer; a scan stops before it
+)
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "listen address")
@@ -118,7 +121,12 @@ func newHandler(db *lsm.DB) http.Handler {
 		// Scan holds the database read lock: fill a buffer first, then send
 		// it, so a slow client cannot block writers.
 		var buf bytes.Buffer
+		truncated := false
 		err := db.Scan(start, end, func(k, v []byte) bool {
+			if buf.Len()+len(k)+len(v)+2 > maxScanBytes {
+				truncated = true
+				return false
+			}
 			fmt.Fprintf(&buf, "%s=%s\n", k, v)
 			limit--
 			return limit > 0
@@ -129,6 +137,10 @@ func newHandler(db *lsm.DB) http.Handler {
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if truncated {
+			// The answer passed maxScanBytes: continue with start = last key + "\x00".
+			w.Header().Set("X-Scan-Truncated", "true")
+		}
 		w.Write(buf.Bytes())
 	})
 	return mux
